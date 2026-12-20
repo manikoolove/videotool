@@ -1,13 +1,38 @@
 #!/usr/bin/env python3
 """
-Інтерактивний пакетний ремуксер аніме-архівів (MKV/MP4 -> MKV) через ffprobe та ffmpeg.
-Працює виключно на стандартній бібліотеці Python, без перекодування (-c copy).
+anime_remux.py — Interactive batch MKV remuxer for anime archives.
 
-Використання:
-    python anime_remux.py "шлях/до/папки1" "шлях/до/папки2"
-або просто:
-    python anime_remux.py
-(скрипт сам запитає шляхи до папок)
+Zero external Python dependencies (standard library only). Uses `ffprobe` to
+inspect streams and `ffmpeg` with `-c copy` (lossless remuxing, no
+re-encoding) to combine video, audio, subtitles, and embedded fonts across
+two or more release folders into clean `.mkv` files.
+
+Features:
+    - Matches episodes across 2+ folders by episode number extracted from
+      filenames (supports `S01E05`, `EP05`, `[01]`, ` - 12 `, etc.).
+    - Uses the first common episode as a template to display all video (v),
+      audio (a), subtitle (s), and attachment/font (t) streams.
+    - Interactive selection of 1 video stream, any number of audio/subtitle
+      streams, default flags, and font attachment folders (`-map X:t?`).
+    - Automatically moves the chosen default audio stream to track #1 (`a:0`)
+      for compatibility with players that ignore the MKV default flag.
+    - Verifies every matched episode against the template (stream counts for
+      v/a/s, selected codec/language signatures, and duration delta > 1.0s
+      to flag potential audio desync). Font count differences are ignored.
+    - Uses `-fflags +genpts` and `-max_interleave_delta 0` to prevent FFmpeg
+      from dropping secondary audio tracks during multi-input MKV muxing.
+    - Optional spec-based output naming, e.g.:
+      `Title_[01]_(H264_704x528_MP3+AAC_jpn+ukr+rus).mkv`
+
+Requirements:
+    - Python 3.8+
+    - FFmpeg and ffprobe available in your system PATH
+
+Usage:
+    python anime_remux.py "path/to/folder1" "path/to/folder2"
+    python anime_remux.py   # prompts interactively for folder paths
+
+License: MIT
 """
 
 from __future__ import annotations
@@ -29,7 +54,7 @@ DURATION_TOLERANCE_SEC = 1.0
 class StreamInfo:
     folder_idx: int
     stream_type: str  # "v", "a", "s", "t"
-    rel_idx: int      # індекс потоку в межах свого типу (0, 1, 2...)
+    rel_idx: int      # 0-based index within its stream type
     codec: str
     lang: str
     title: str
@@ -37,7 +62,7 @@ class StreamInfo:
     is_attached_pic: bool = False
 
     def signature(self) -> Tuple[str, str]:
-        """Сигнатура для звірки серії зі зразком."""
+        """Minimal identity tuple used to compare episodes against the template."""
         return (self.codec, self.lang)
 
     def label(self, folder_name: str) -> str:
@@ -49,7 +74,7 @@ class StreamInfo:
         if self.extra:
             parts.append(self.extra)
         if self.is_attached_pic:
-            parts.append("[обкладинка]")
+            parts.append("[cover]")
         return f"[{folder_name}] {self.stream_type}:{self.rel_idx} | " + " | ".join(parts)
 
 
@@ -67,52 +92,63 @@ class MediaInfo:
 
 
 def check_dependencies() -> None:
+    """Verify that both `ffmpeg` and `ffprobe` are available in PATH."""
     missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
     if missing:
-        print(f"Помилка: не знайдено у PATH: {', '.join(missing)}.")
-        print("Встанови FFmpeg (він включає й ffprobe) і спробуй ще раз.")
+        print(f"Error: missing required tool(s) in PATH: {', '.join(missing)}.")
+        print("Install FFmpeg (which includes ffprobe) and try again.")
         sys.exit(1)
 
 
 def clean_path(raw: str) -> Path:
+    """Strip surrounding quotes and resolve a user-supplied filesystem path."""
     return Path(raw.strip().strip('"').strip("'")).expanduser().resolve()
 
 
 def ask_folders() -> Tuple[List[Path], Path]:
+    """Read 2+ source folders from CLI arguments or interactively, plus output path."""
     if len(sys.argv) >= 3:
         folders = [clean_path(arg) for arg in sys.argv[1:]]
     else:
-        print("Введи шляхи до 2 або більше папок із серіями (порожній рядок — завершити):")
+        print("Enter paths to 2 or more episode folders (press Enter on a blank line to finish):")
         folders = []
         while True:
-            raw = input(f"  Папка {len(folders) + 1}: ").strip()
+            raw = input(f"  Folder {len(folders) + 1}: ").strip()
             if not raw:
                 if len(folders) >= 2:
                     break
-                print("  Потрібно вказати щонайменше 2 папки.")
+                print("  Please provide at least 2 folders.")
                 continue
             p = clean_path(raw)
             if not p.is_dir():
-                print(f"  Не знайдено папку: {p}")
+                print(f"  Directory not found: {p}")
                 continue
             folders.append(p)
 
     for p in folders:
         if not p.is_dir():
-            print(f"Помилка: шлях не є папкою: {p}")
+            print(f"Error: path is not a directory: {p}")
             sys.exit(1)
 
     default_out = folders[0].parent / "remuxed_mkv"
-    raw_out = input(f"Папка для збереження готових .mkv [{default_out}]: ").strip()
+    raw_out = input(f"Output folder for remuxed .mkv files [{default_out}]: ").strip()
     out_dir = clean_path(raw_out) if raw_out else default_out
     return folders, out_dir
 
 
+def normalize_ep(num_str: str) -> str:
+    """Zero-pad integer episode numbers (e.g. '1' -> '01', '12.5' -> '12.5')."""
+    if "." in num_str:
+        whole, frac = num_str.split(".", 1)
+        return f"{int(whole):02d}.{frac}"
+    return f"{int(num_str):02d}"
+
+
 def extract_ep_key(filename: str) -> Optional[str]:
-    """Витягує номер серії з назви аніме-файлу (наприклад '01', '12', '12.5')."""
+    """Extract an episode number from common anime release filenames."""
     stem = Path(filename).stem
 
-    # 1. Явні шаблони S01E05 / E05 / EP05 / Episode 05
+    # 1. Explicit patterns: S01E05, E05, EP05, Episode 05
     explicit = re.search(
         r"(?:s\d{1,2}\s*e|(?<![a-zA-Z])(?:ep|episode)\s*|(?<![a-zA-Z])e)(\d{1,3}(?:\.\d+)?)(?!\d)",
         stem,
@@ -121,12 +157,12 @@ def extract_ep_key(filename: str) -> Optional[str]:
     if explicit:
         return normalize_ep(explicit.group(1))
 
-    # 2. Номер серії прямо у квадратних дужках: Ai_Monogatari_9_Love_Stories_[01]_...
+    # 2. Bracketed episode number: Ai_Monogatari_9_Love_Stories_[01]_...
     bracket_ep = re.search(r"\[(\d{1,3}(?:\.\d+)?)\]", stem)
     if bracket_ep:
         return normalize_ep(bracket_ep.group(1))
 
-    # Прибираємо теги у дужках і технічні маркери (1080p, x265, 10bit, 1920x1080)
+    # Remove remaining bracketed tags and common technical tokens before fallback matching
     cleaned = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", stem)
     cleaned = re.sub(
         r"\b(?:\d{3,4}x\d{3,4}|\d{3,4}p|\d{1,2}bit|x26[45]|h\.?26[45]|av1|aac|flac|opus|ac3|eac3)\b",
@@ -135,12 +171,12 @@ def extract_ep_key(filename: str) -> Optional[str]:
         flags=re.IGNORECASE,
     )
 
-    # 3. Класичний фансаб-шаблон " - 05 "
+    # 3. Standard fansub delimiter: " - 05 "
     dash = re.search(r"-\s*(\d{1,3}(?:\.\d+)?)\b", cleaned)
     if dash:
         return normalize_ep(dash.group(1))
 
-    # 4. Останнє окреме число 1–3 цифри (не злиплене з літерами/підкресленням, крім _05_)
+    # 4. Last standalone 1-3 digit number
     nums = re.findall(r"(?<![a-zA-Z\d])(\d{1,3}(?:\.\d+)?)(?![a-zA-Z\d])", cleaned)
     if nums:
         return normalize_ep(nums[-1])
@@ -149,7 +185,7 @@ def extract_ep_key(filename: str) -> Optional[str]:
 
 
 def guess_base_title(filename: str) -> str:
-    """Акуратно витягує базову назву релізу без [01], характеристик і розширення."""
+    """Derive a clean base release title by stripping bracketed tags and trailing separators."""
     stem = Path(filename).stem
     stem = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", stem)
     stem = re.sub(r"[\s_.-]+$", "", stem)
@@ -164,7 +200,7 @@ def build_spec_filename(
     v_stream: StreamInfo,
     a_streams: List[StreamInfo],
 ) -> str:
-    """Формує назву виду Title_[01]_(H264_704x528_AAC+MP3_ukr+rus+jpn).mkv"""
+    """Build a descriptive output filename such as Title_[01]_(H264_704x528_AAC_jpn).mkv."""
     specs: List[str] = []
     if v_stream.codec:
         specs.append(v_stream.codec.upper())
@@ -179,8 +215,8 @@ def build_spec_filename(
             specs.append("12bit")
 
     if a_streams:
-        a_codecs = []
-        a_langs = []
+        a_codecs: List[str] = []
+        a_langs: List[str] = []
         for s in a_streams:
             c = s.codec.upper()
             if c and c not in a_codecs:
@@ -197,30 +233,25 @@ def build_spec_filename(
     return f"{safe_title}_[{ep_key}]_({spec_str}).mkv"
 
 
-def normalize_ep(num_str: str) -> str:
-    if "." in num_str:
-        whole, frac = num_str.split(".", 1)
-        return f"{int(whole):02d}.{frac}"
-    return f"{int(num_str):02d}"
-
-
 def scan_folder(folder: Path) -> Dict[str, Path]:
+    """Map detected episode keys to video files inside a single directory."""
     episodes: Dict[str, Path] = {}
     for file in sorted(folder.iterdir()):
         if not file.is_file() or file.suffix.lower() not in VIDEO_EXTS:
             continue
         key = extract_ep_key(file.name)
         if key is None:
-            print(f"  [Увага] Не вдалося визначити номер серії: {file.name}")
+            print(f"  [Warning] Could not detect episode number: {file.name}")
             continue
         if key in episodes:
-            print(f"  [Увага] Дубль серії {key} у '{folder.name}': {file.name} (залишено {episodes[key].name})")
+            print(f"  [Warning] Duplicate episode {key} in '{folder.name}': {file.name} (keeping {episodes[key].name})")
             continue
         episodes[key] = file
     return episodes
 
 
 def probe_file(path: Path, folder_idx: int) -> MediaInfo:
+    """Inspect container duration and v/a/s/t streams via ffprobe JSON output."""
     cmd = [
         "ffprobe",
         "-v",
@@ -233,7 +264,7 @@ def probe_file(path: Path, folder_idx: int) -> MediaInfo:
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
-        raise RuntimeError(f"ffprobe помилка для {path.name}: {res.stderr.strip()}")
+        raise RuntimeError(f"ffprobe failed for {path.name}: {res.stderr.strip()}")
 
     data = json.loads(res.stdout)
     fmt_dur = data.get("format", {}).get("duration")
@@ -290,10 +321,11 @@ def probe_file(path: Path, folder_idx: int) -> MediaInfo:
 
 
 def parse_multi_choice(raw: str, max_val: int, allow_empty: bool = True) -> Optional[List[int]]:
+    """Parse comma/space-separated 1-based selections, 'all', or empty/0."""
     text = raw.strip().lower()
-    if text in ("", "0", "none", "ні", "-"):
+    if text in ("", "0", "none", "no", "-"):
         return [] if allow_empty else None
-    if text in ("all", "всі", "усі", "*"):
+    if text in ("all", "*"):
         return list(range(max_val))
 
     picked: List[int] = []
@@ -312,11 +344,12 @@ def parse_multi_choice(raw: str, max_val: int, allow_empty: bool = True) -> Opti
 def ask_single(prompt: str, max_val: int, allow_none: bool = False) -> Optional[int]:
     while True:
         raw = input(prompt).strip().lower()
-        if allow_none and raw in ("", "0", "none", "ні", "-"):
+        if allow_none and raw in ("", "0", "none", "no", "-"):
             return None
         if raw.isdigit() and 1 <= int(raw) <= max_val:
             return int(raw) - 1
-        print(f"  Введи число від 1 до {max_val}" + (" (або Enter для 'без вибору')." if allow_none else "."))
+        hint = " (or press Enter for none)" if allow_none else ""
+        print(f"  Enter a number from 1 to {max_val}{hint}.")
 
 
 def ask_multi(prompt: str, max_val: int, allow_empty: bool = True) -> List[int]:
@@ -325,7 +358,8 @@ def ask_multi(prompt: str, max_val: int, allow_empty: bool = True) -> List[int]:
         res = parse_multi_choice(raw, max_val, allow_empty=allow_empty)
         if res is not None:
             return res
-        print(f"  Введи номери через кому (напр. 1, 2), 'all' або {'0/Enter щоб пропустити' if allow_empty else 'хоча б один номер'}.")
+        empty_hint = "0/Enter to skip" if allow_empty else "at least one number"
+        print(f"  Enter numbers separated by commas (e.g. 1, 2), 'all', or {empty_hint}.")
 
 
 def ep_sort_key(key: str) -> Tuple[int, float]:
@@ -336,62 +370,61 @@ def main() -> None:
     check_dependencies()
     folders, out_dir = ask_folders()
 
-    print("\nСканую папки та зіставляю номери серій...")
+    print("\nScanning folders and matching episode numbers...")
     folder_eps = [scan_folder(f) for f in folders]
     for f, eps in zip(folders, folder_eps):
-        print(f"  {f.name}: знайдено {len(eps)} серій")
+        print(f"  {f.name}: found {len(eps)} episode(s)")
 
     common_keys = sorted(set.intersection(*(set(e.keys()) for e in folder_eps)), key=ep_sort_key)
     if not common_keys:
-        print("Помилка: не знайдено жодної спільної серії у всіх папках.")
+        print("Error: no common episodes found across all folders.")
         sys.exit(1)
 
     all_keys = sorted(set.union(*(set(e.keys()) for e in folder_eps)), key=ep_sort_key)
     missing_keys = [k for k in all_keys if k not in common_keys]
     if missing_keys:
-        print(f"  [Увага] Серії, яких бракує в частині папок (пропущено): {', '.join(missing_keys)}")
+        print(f"  [Warning] Episodes missing from one or more folders (skipped): {', '.join(missing_keys)}")
 
     sample_key = common_keys[0]
-    print(f"\nВикористовую серію #{sample_key} як зразок для вибору доріжок:")
+    print(f"\nUsing episode #{sample_key} as the template for stream selection:")
     sample_infos = [probe_file(eps[sample_key], i) for i, eps in enumerate(folder_eps)]
 
     for i, info in enumerate(sample_infos):
         t_cnt = len(info.streams_by_type["t"])
-        print(f"\n--- Папка {i + 1}: {folders[i].name} ({info.path.name}, {info.duration:.2f} с) ---")
+        print(f"\n--- Folder {i + 1}: {folders[i].name} ({info.path.name}, {info.duration:.2f}s) ---")
         for stype in ("v", "a", "s"):
             for s in info.streams_by_type[stype]:
                 print("  " + s.label(folders[i].name))
         if t_cnt:
-            print(f"  [{folders[i].name}] t: {t_cnt} вкладених файлів (шрифти/вкладення)")
+            print(f"  [{folders[i].name}] t: {t_cnt} attachment(s) (fonts/files)")
 
-    # Збираємо плоскі списки для вибору
     all_v = [s for info in sample_infos for s in info.streams_by_type["v"]]
     all_a = [s for info in sample_infos for s in info.streams_by_type["a"]]
     all_s = [s for info in sample_infos for s in info.streams_by_type["s"]]
     folders_with_t = [i for i, info in enumerate(sample_infos) if info.streams_by_type["t"]]
 
     if not all_v:
-        print("Помилка: у зразку не знайдено жодної відеодоріжки.")
+        print("Error: no video streams found in the template episode.")
         sys.exit(1)
 
-    print("\n=== 1. ВИБІР ВІДЕО (1 доріжка) ===")
+    print("\n=== 1. VIDEO SELECTION (1 stream) ===")
     for n, s in enumerate(all_v, 1):
         print(f"  {n}. {s.label(folders[s.folder_idx].name)}")
-    v_choice = all_v[ask_single("Обери номер відеодоріжки: ", len(all_v))]
+    v_choice = all_v[ask_single("Select video stream number: ", len(all_v))]
 
     selected_a: List[StreamInfo] = []
     default_a_pos: Optional[int] = None
     if all_a:
-        print("\n=== 2. ВИБІР АУДІО (через кому, напр. 1, 3; 'all' або Enter = без звуку) ===")
+        print("\n=== 2. AUDIO SELECTION (comma-separated, e.g. 1, 3; 'all' or Enter for none) ===")
         for n, s in enumerate(all_a, 1):
             print(f"  {n}. {s.label(folders[s.folder_idx].name)}")
-        a_idxs = ask_multi("Обери аудіодоріжки: ", len(all_a), allow_empty=True)
+        a_idxs = ask_multi("Select audio stream(s): ", len(all_a), allow_empty=True)
         selected_a = [all_a[i] for i in a_idxs]
         if selected_a:
-            print("Яку аудіодоріжку зробити DEFAULT (та підняти першою для кращої сумісності)?")
+            print("Which audio stream should be DEFAULT (and placed first for compatibility)?")
             for n, s in enumerate(selected_a, 1):
                 print(f"  {n}. {s.label(folders[s.folder_idx].name)}")
-            default_a_pos = ask_single("Номер default аудіо (Enter = без default): ", len(selected_a), allow_none=True)
+            default_a_pos = ask_single("Default audio number (Enter for none): ", len(selected_a), allow_none=True)
             if default_a_pos is not None and default_a_pos != 0:
                 chosen = selected_a.pop(default_a_pos)
                 selected_a.insert(0, chosen)
@@ -400,27 +433,26 @@ def main() -> None:
     selected_s: List[StreamInfo] = []
     default_s_pos: Optional[int] = None
     if all_s:
-        print("\n=== 3. ВИБІР СУБТИТРІВ (через кому; 'all' або Enter = без субтитрів) ===")
+        print("\n=== 3. SUBTITLE SELECTION (comma-separated; 'all' or Enter for none) ===")
         for n, s in enumerate(all_s, 1):
             print(f"  {n}. {s.label(folders[s.folder_idx].name)}")
-        s_idxs = ask_multi("Обери субтитри: ", len(all_s), allow_empty=True)
+        s_idxs = ask_multi("Select subtitle stream(s): ", len(all_s), allow_empty=True)
         selected_s = [all_s[i] for i in s_idxs]
         if selected_s:
-            print("Яку субтитр-доріжку зробити DEFAULT?")
+            print("Which subtitle stream should be DEFAULT?")
             for n, s in enumerate(selected_s, 1):
                 print(f"  {n}. {s.label(folders[s.folder_idx].name)}")
-            default_s_pos = ask_single("Номер default субтитрів (Enter = без default): ", len(selected_s), allow_none=True)
+            default_s_pos = ask_single("Default subtitle number (Enter for none): ", len(selected_s), allow_none=True)
 
     selected_t_folders: List[int] = []
     if folders_with_t:
-        print("\n=== 4. ВКЛАДЕНІ ШРИФТИ (потоки t?) ===")
+        print("\n=== 4. EMBEDDED ATTACHMENTS / FONTS (t? streams) ===")
         for n, fi in enumerate(folders_with_t, 1):
             cnt = len(sample_infos[fi].streams_by_type["t"])
-            print(f"  {n}. {folders[fi].name} ({cnt} шт. у зразку)")
-        t_idxs = ask_multi("З яких папок переносити ВСІ шрифти (Enter = не переносити): ", len(folders_with_t), allow_empty=True)
+            print(f"  {n}. {folders[fi].name} ({cnt} file(s) in template)")
+        t_idxs = ask_multi("Copy ALL attachments from folder(s) (Enter for none): ", len(folders_with_t), allow_empty=True)
         selected_t_folders = [folders_with_t[i] for i in t_idxs]
 
-    # Які папки реально потрібні для збірки
     used_folder_idxs = sorted(
         {v_choice.folder_idx}
         | {s.folder_idx for s in selected_a}
@@ -429,8 +461,8 @@ def main() -> None:
     )
     folder_to_input_idx = {fi: idx for idx, fi in enumerate(used_folder_idxs)}
 
-    # Перевірка всіх серій зі зразком
-    print(f"\nЗвіряю всі {len(common_keys)} серій зі зразком #{sample_key}...")
+    # Verify all matched episodes against the template
+    print(f"\nVerifying all {len(common_keys)} episode(s) against template #{sample_key}...")
     warnings_by_ep: Dict[str, List[str]] = {}
     ep_infos_cache: Dict[str, Dict[int, MediaInfo]] = {}
 
@@ -441,30 +473,30 @@ def main() -> None:
             infos[fi] = probe_file(folder_eps[fi][key], fi)
         ep_infos_cache[key] = infos
 
-        # 1. Звірка кількості v/a/s у використаних папках (t ігноруємо)
+        # 1. Stream counts for v/a/s (attachment count differences are ignored for anime releases)
         for fi in used_folder_idxs:
             for stype in ("v", "a", "s"):
                 expected = len(sample_infos[fi].streams_by_type[stype])
                 actual = len(infos[fi].streams_by_type[stype])
                 if actual != expected:
                     ep_warnings.append(
-                        f"{folders[fi].name}: кількість потоків '{stype}' = {actual} (у зразку {expected})"
+                        f"{folders[fi].name}: '{stype}' stream count = {actual} (template has {expected})"
                     )
 
-        # 2. Звірка кодеків і мов для кожної обраної доріжки
+        # 2. Codec and language signatures for selected streams
         for sel in [v_choice] + selected_a + selected_s:
             cur = infos[sel.folder_idx].get_stream(sel.stream_type, sel.rel_idx)
             if cur is None:
                 ep_warnings.append(
-                    f"Відсутня доріжка {sel.stream_type}:{sel.rel_idx} у '{folders[sel.folder_idx].name}'"
+                    f"Missing stream {sel.stream_type}:{sel.rel_idx} in '{folders[sel.folder_idx].name}'"
                 )
             elif cur.signature() != sel.signature():
                 ep_warnings.append(
-                    f"Змінилась доріжка {sel.stream_type}:{sel.rel_idx} у '{folders[sel.folder_idx].name}': "
-                    f"{cur.codec}/{cur.lang or '?'} замість {sel.codec}/{sel.lang or '?'}"
+                    f"Stream {sel.stream_type}:{sel.rel_idx} changed in '{folders[sel.folder_idx].name}': "
+                    f"{cur.codec}/{cur.lang or '?'} instead of {sel.codec}/{sel.lang or '?'}"
                 )
 
-        # 3. Перевірка тривалості (ризик розсинхрону > 1 с)
+        # 3. Duration mismatch check (potential desync > 1.0s)
         base_dur = infos[v_choice.folder_idx].duration
         for fi in used_folder_idxs:
             if fi == v_choice.folder_idx:
@@ -473,8 +505,8 @@ def main() -> None:
             diff = other_dur - base_dur
             if abs(diff) > DURATION_TOLERANCE_SEC:
                 ep_warnings.append(
-                    f"Тривалість відрізняється від відео ({base_dur:.2f} с): "
-                    f"'{folders[fi].name}' = {other_dur:.2f} с ({diff:+.2f} с)"
+                    f"Duration differs from video ({base_dur:.2f}s): "
+                    f"'{folders[fi].name}' = {other_dur:.2f}s ({diff:+.2f}s)"
                 )
 
         if ep_warnings:
@@ -482,37 +514,36 @@ def main() -> None:
 
     run_mode = "a"
     if warnings_by_ep:
-        print(f"\nЗнайдено попередження у {len(warnings_by_ep)} серіях:")
+        print(f"\nFound warnings in {len(warnings_by_ep)} episode(s):")
         for key, msgs in warnings_by_ep.items():
-            print(f"  Серія #{key}:")
+            print(f"  Episode #{key}:")
             for m in msgs:
                 print(f"    - {m}")
-        print("\nЩо робити?")
-        print("  [a] Зібрати ВСІ серії (включно з проблемними)")
-        print("  [s] Пропустити проблемні, зібрати лише чисті")
-        print("  [q] Скасувати")
+        print("\nHow would you like to proceed?")
+        print("  [a] Remux ALL episodes (including those with warnings)")
+        print("  [s] Skip flagged episodes, remux clean ones only")
+        print("  [q] Quit")
         while True:
-            ans = input("Твій вибір [a/s/q]: ").strip().lower()
+            ans = input("Choice [a/s/q]: ").strip().lower()
             if ans in ("a", "s", "q"):
                 run_mode = ans
                 break
         if run_mode == "q":
-            print("Скасовано.")
+            print("Cancelled.")
             return
     else:
-        print("Усі серії повністю відповідають зразку та поріг тривалості (<= 1 с) витримано.")
+        print("All episodes match the template and pass the duration check (<= 1.0s delta).")
 
-    # Вибір формату імен вихідних файлів
-    print("\n=== 5. ФОРМАТ НАЗВ ВИХІДНИХ ФАЙЛІВ ===")
+    print("\n=== 5. OUTPUT FILENAME FORMAT ===")
     orig_preview = f"{sample_infos[v_choice.folder_idx].path.stem}.mkv"
     suggested_title = guess_base_title(sample_infos[v_choice.folder_idx].path.name)
     spec_preview = build_spec_filename(suggested_title, sample_key, v_choice, selected_a)
-    print(f"  1. Залишити оригінальну назву -> {orig_preview}")
-    print(f"  2. За характеристиками       -> {spec_preview}")
-    name_mode = ask_single("Обери формат назв [1/2]: ", 2)
+    print(f"  1. Keep original filename -> {orig_preview}")
+    print(f"  2. Use media specs        -> {spec_preview}")
+    name_mode = ask_single("Choose naming mode [1/2]: ", 2)
     base_title = suggested_title
     if name_mode == 1:
-        custom = input(f"Базова назва [{suggested_title}]: ").strip()
+        custom = input(f"Base title [{suggested_title}]: ").strip()
         if custom:
             base_title = custom
 
@@ -524,7 +555,7 @@ def main() -> None:
 
     for idx_num, key in enumerate(common_keys, 1):
         if run_mode == "s" and key in warnings_by_ep:
-            print(f"[{idx_num}/{len(common_keys)}] Пропускаю серію #{key} (є попередження)")
+            print(f"[{idx_num}/{len(common_keys)}] Skipping episode #{key} (flagged with warnings)")
             skip_count += 1
             continue
 
@@ -538,32 +569,29 @@ def main() -> None:
             out_name = build_spec_filename(base_title, key, cur_v, cur_a)
         else:
             out_name = f"{infos[v_choice.folder_idx].path.stem}.mkv"
+
         out_path = out_dir / out_name
 
-        # -v warning замість -v error, щоб бачити попередження про DTS/таймкоди
+        # Use `-v warning` so timestamp/DTS issues are visible instead of silently hidden
         cmd: List[str] = ["ffmpeg", "-y", "-v", "warning"]
         for fi in used_folder_idxs:
             cmd.extend(["-fflags", "+genpts", "-i", str(infos[fi].path)])
 
-        # Карта відео
         cmd.extend(["-map", f"{folder_to_input_idx[v_choice.folder_idx]}:v:{v_choice.rel_idx}"])
 
-        # Карта аудіо
         for s in selected_a:
             cmd.extend(["-map", f"{folder_to_input_idx[s.folder_idx]}:a:{s.rel_idx}"])
 
-        # Карта субтитрів
         for s in selected_s:
             cmd.extend(["-map", f"{folder_to_input_idx[s.folder_idx]}:s:{s.rel_idx}"])
 
-        # Карта шрифтів/вкладень (t? — не падає, якщо в якійсь серії шрифтів немає)
+        # `t?` ignores missing attachments without failing if an episode has no fonts
         for fi in selected_t_folders:
             cmd.extend(["-map", f"{folder_to_input_idx[fi]}:t?"])
 
-        # Без перекодування + безпечний інтерлівінг потоків із різних файлів у MKV
+        # Lossless copy + safe interleaving for multi-input MKV muxing
         cmd.extend(["-c", "copy", "-max_interleave_delta", "0"])
 
-        # Явно виставляємо default для аудіо і субтитрів
         for i in range(len(selected_a)):
             flag = "default" if default_a_pos == i else "0"
             cmd.extend([f"-disposition:a:{i}", flag])
@@ -575,26 +603,26 @@ def main() -> None:
         cmd.append(str(out_path))
 
         if not printed_cmd:
-            print("\nКоманда FFmpeg (для першої серії):")
+            print("\nFFmpeg command (first episode):")
             print("  " + " ".join(f'"{c}"' if " " in c else c for c in cmd) + "\n")
             printed_cmd = True
 
-        print(f"[{idx_num}/{len(common_keys)}] Збираю серію #{key} -> {out_name} ...", end=" ", flush=True)
+        print(f"[{idx_num}/{len(common_keys)}] Remuxing episode #{key} -> {out_name} ...", end=" ", flush=True)
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             print("OK")
             if res.stderr.strip():
-                print("  [Попередження FFmpeg]:")
+                print("  [FFmpeg warnings]:")
                 for line in res.stderr.strip().splitlines()[:8]:
                     print("    " + line)
             ok_count += 1
         else:
-            print("ПОМИЛКА")
-            print("  " + res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "  Невідома помилка ffmpeg")
+            print("ERROR")
+            print("  " + res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "  Unknown ffmpeg error")
             err_count += 1
 
-    print(f"\nГотово! Успішно: {ok_count}, пропущено: {skip_count}, помилок: {err_count}.")
-    print(f"Результат збережено в: {out_dir}")
+    print(f"\nDone! Succeeded: {ok_count}, skipped: {skip_count}, errors: {err_count}.")
+    print(f"Output saved to: {out_dir}")
 
 
 if __name__ == "__main__":
