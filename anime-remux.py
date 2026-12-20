@@ -21,8 +21,6 @@ Features:
       to flag potential audio desync). Font count differences are ignored.
     - Uses `-fflags +genpts` and `-max_interleave_delta 0` to prevent FFmpeg
       from dropping secondary audio tracks during multi-input MKV muxing.
-    - Optional spec-based output naming, e.g.:
-      `Title_[01]_(H264_704x528_MP3+AAC_jpn+ukr+rus).mkv`
 
 Requirements:
     - Python 3.8+
